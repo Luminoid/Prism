@@ -30,6 +30,11 @@ struct PRMLogTests {
         var all: [PRMLogEntry] {
             entries.withLock { $0 }.filter { $0.category == PRMLogTests.category.name }
         }
+
+        /// Appends to this capture, for passing to `withScopedConfiguration` directly.
+        var handler: @Sendable (PRMLogEntry) -> Void {
+            { self.append($0) }
+        }
     }
 
     static let category = PRMLog.Category("LogCoreTests")
@@ -100,6 +105,52 @@ struct PRMLogTests {
             PRMLog.debug(Self.category, "trace")
         }
         #expect(entries.map(\.level) == [.debug])
+    }
+
+    @Test
+    func `an async scope records debug lines from its body and child tasks, leaving the process-wide settings alone`() async {
+        let capture = Capture()
+        await PRMLog.withScopedConfiguration(minimumLevel: .debug, handler: capture.handler) {
+            #expect(PRMLog.minimumLevel == .info)
+            #expect(PRMLog.handler == nil)
+            await Task.yield()
+            PRMLog.debug(Self.category, "after a suspension")
+            async let child: Void = PRMLog.debug(Self.category, "child task")
+            await child
+            let unstructured = Task { PRMLog.debug(Self.category, "unstructured task") }
+            await unstructured.value
+        }
+        #expect(capture.all.map(\.message) == ["after a suspension", "child task", "unstructured task"])
+        #expect(!PRMLog.isLogging(.debug))
+    }
+
+    @Test
+    func `a task outside an async scope keeps the process-wide settings while the scope is active`() async {
+        let capture = Capture()
+        let outsideWasLoggingDebug = await PRMLog.withScopedConfiguration(minimumLevel: .debug, handler: capture.handler) {
+            // A detached task inherits no task-locals: it runs beside the scope, not in it.
+            let outside = Task.detached {
+                PRMLog.notice(Self.category, "outside")
+                return PRMLog.isLogging(.debug)
+            }
+            let wasLoggingDebug = await outside.value
+            PRMLog.debug(Self.category, "inside")
+            return wasLoggingDebug
+        }
+        #expect(!outsideWasLoggingDebug)
+        #expect(capture.all.map(\.message) == ["inside"])
+    }
+
+    @Test
+    func `an async scope stops delivering once it returns`() async {
+        let capture = Capture()
+        await PRMLog.withScopedConfiguration(minimumLevel: .debug, handler: capture.handler) {
+            await Task.yield()
+            PRMLog.debug(Self.category, "inside")
+        }
+        PRMLog.debug(Self.category, "after, below the process-wide threshold")
+        PRMLog.notice(Self.category, "after")
+        #expect(capture.all.map(\.message) == ["inside"])
     }
 
     @Test
